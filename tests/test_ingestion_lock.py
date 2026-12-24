@@ -76,7 +76,7 @@ def test_disconnect_during_scrape_stops_stale_run(
 
 
 def test_disconnect_during_download_aborts_remaining_work(
-    tick, item, sessions, monkeypatch, run_connections, tmp_path
+    tick, item, sessions, monkeypatch, run_connections, archive
 ):
     fetch = DownloadService.fetch_pdf
 
@@ -89,7 +89,7 @@ def test_disconnect_during_download_aborts_remaining_work(
     assert tick({"items": [item, dict(item, source_id="second")]}) == 1
     assert len(tick.downloads) == 1
     assert len(run_connections) == 1
-    assert not list(tmp_path.rglob("*.pdf"))
+    assert not list(archive.objects.all())
     with sessions() as db:
         assert db.scalars(select(OrderResource.downloaded_at)).all() == [None, None]
 

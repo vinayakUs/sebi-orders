@@ -1,6 +1,7 @@
 """One ingestion run. crond is responsible for scheduling it."""
 
 import logging
+from contextlib import closing
 from datetime import date
 
 import httpx
@@ -18,7 +19,7 @@ from common.logger import configure_logging, error_summary
 from ingestion.download_service import DownloadService
 from ingestion.ingestion_service import IngestionService
 from ingestion.scraper_client import ScraperClient
-from storage.storage_service import StorageService
+from storage.storage_service import StorageService, build_s3_client
 
 LOG = logging.getLogger(__name__)
 
@@ -55,12 +56,13 @@ def main() -> int:
     try:
         configure_logging(LoggingConfig())
         scraper = ScraperConfig()
-        storage = StorageService(StorageConfig().storage_root)
+        archive = StorageConfig()
         settings = IngestionConfig()
         engine = build_engine(DatabaseConfig())
         try:
             token = scraper.scraper_token.get_secret_value().strip()
             with (
+                closing(build_s3_client(archive)) as s3,
                 httpx.Client(
                     base_url=str(scraper.scraper_url),
                     headers={"Authorization": f"Bearer {token}"},
@@ -70,6 +72,7 @@ def main() -> int:
                 ) as api,
                 httpx.Client(timeout=60, follow_redirects=False, trust_env=False) as files,
             ):
+                storage = StorageService(s3, archive.s3_bucket)
                 return run(engine, ScraperClient(api), settings.start_date, files, storage)
         finally:
             engine.dispose()

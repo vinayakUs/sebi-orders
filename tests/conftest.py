@@ -5,8 +5,10 @@ from io import BytesIO
 from pathlib import Path
 from uuid import uuid4
 
+import boto3
 import httpx
 import pytest
+from moto import mock_aws
 from pypdf import PdfWriter
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
@@ -71,15 +73,39 @@ def pdf():
 
 
 @pytest.fixture
-def tick(engine, monkeypatch, tmp_path, pdf):
-    """Run the real entry point with HTTP replaced and storage in a temporary directory."""
-    client = httpx.Client
+def archive(monkeypatch, tmp_path):
+    """Run against a fresh in-memory S3 service with no live credentials or endpoints."""
     monkeypatch.chdir(tmp_path)
+    for key in (
+        "S3_ENDPOINT_URL",
+        "S3_ACCESS_KEY_ID",
+        "S3_SECRET_ACCESS_KEY",
+        "S3_SESSION_TOKEN",
+        "AWS_ENDPOINT_URL",
+        "AWS_ENDPOINT_URL_S3",
+        "AWS_PROFILE",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("S3_BUCKET", "test-sebi-orders")
+    monkeypatch.setenv("S3_REGION", "us-east-1")
+    monkeypatch.setenv("S3_ADDRESSING_STYLE", "auto")
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+    with mock_aws():
+        s3 = boto3.resource("s3", region_name="us-east-1")
+        bucket = s3.Bucket("test-sebi-orders")
+        bucket.create()
+        yield bucket
+        s3.meta.client.close()
+
+
+@pytest.fixture
+def tick(engine, monkeypatch, archive, pdf):
+    """Run the real entry point with mock scraper, PDF and S3 requests."""
+    client = httpx.Client
     for key, value in {
         "DATABASE_URL": engine.url.render_as_string(hide_password=False),
         "SCRAPER_URL": "https://scraper.example.com",
         "SCRAPER_TOKEN": "sample-token",
-        "STORAGE_ROOT": str(tmp_path),
         "START_DATE": "2026-11-01",
     }.items():
         monkeypatch.setenv(key, value)

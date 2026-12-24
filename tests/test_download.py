@@ -1,5 +1,4 @@
 from hashlib import sha256
-from uuid import uuid4
 
 import pytest
 from sqlalchemy import select
@@ -7,23 +6,6 @@ from sqlalchemy import select
 from ingestion import download_service
 from ingestion.download_service import DownloadService
 from models import OrderResource
-from storage.storage_service import StorageService
-
-
-def test_storage_replays_and_conflicts(tmp_path, pdf):
-    store = StorageService(tmp_path)
-    key = store.generate_storage_key(uuid4())
-    assert not store.exists(key)
-    receipt = store.save(key, pdf)
-    assert store.exists(key)
-    assert store.get(key) == pdf
-    assert receipt == store.save(key, pdf)
-    assert receipt.sha256 == sha256(pdf).hexdigest()
-    with pytest.raises(FileExistsError):
-        store.save(key, b"different")
-    assert store.get(key) == pdf
-    with pytest.raises(ValueError):
-        store.save("../outside", pdf)
 
 
 @pytest.mark.parametrize("content", [b"<html>error</html>", b"", b"%PDF-broken"])
@@ -35,7 +17,7 @@ def test_invalid_content(content):
 
 
 @pytest.mark.postgres
-def test_replay_skips_stored_file(tick, item, sessions, tmp_path, pdf):
+def test_replay_skips_stored_file(tick, item, sessions, archive, tmp_path, pdf):
     assert tick({"items": [item]}) == 0
     changed = dict(
         item, resources=[{"role": "main", "download_url": "https://www.sebi.gov.in/changed.pdf"}]
@@ -46,7 +28,11 @@ def test_replay_skips_stored_file(tick, item, sessions, tmp_path, pdf):
     with sessions() as session:
         saved = session.scalars(select(OrderResource)).one()
         assert saved.object_key == f"sebi/orders/{saved.order_id}/main.pdf"
-        assert (tmp_path / saved.object_key).read_bytes() == pdf
+        obj = archive.Object(saved.object_key)
+        assert obj.get()["Body"].read() == pdf
+        assert obj.content_type == "application/pdf"
+        assert obj.metadata["sha256"] == sha256(pdf).hexdigest()
+        assert not list(tmp_path.rglob("*.pdf"))
         assert saved.download_url == item["resources"][0]["download_url"]
         assert saved.sha256 == sha256(pdf).hexdigest()
         assert saved.size_bytes == len(pdf)
@@ -87,7 +73,7 @@ def test_incomplete_downloads_stay_pending(failure, tick, item, sessions):
 
 
 @pytest.mark.postgres
-def test_recover_file_written_before_receipt(tick, item, sessions, monkeypatch):
+def test_recover_file_written_before_receipt(tick, item, sessions, monkeypatch, archive):
     from repositories.order_resource_repository import OrderResourceRepository
 
     def crash(*args, **kwargs):
@@ -98,7 +84,9 @@ def test_recover_file_written_before_receipt(tick, item, sessions, monkeypatch):
         assert tick({"items": [item]}) == 1
     with sessions() as session:
         assert session.scalar(select(OrderResource.downloaded_at)) is None
+    assert len(list(archive.objects.all())) == 1
     assert tick({"items": []}) == 0
+    assert len(list(archive.objects.all())) == 1
     with sessions() as session:
         assert session.scalar(select(OrderResource.downloaded_at)) is not None
 
@@ -165,7 +153,7 @@ def test_invalid_replacement_cannot_displace_pending_url(tick, item, sessions):
 
 
 @pytest.mark.postgres
-def test_url_change_during_download_discards_old_bytes(tick, item, sessions, monkeypatch, tmp_path):
+def test_url_change_during_download_discards_old_bytes(tick, item, sessions, monkeypatch, archive):
     original = item["resources"][0]["download_url"]
     replacement = "https://sebi.gov.in/updated.pdf"
     fetch = DownloadService.fetch_pdf
@@ -179,7 +167,7 @@ def test_url_change_during_download_discards_old_bytes(tick, item, sessions, mon
     with monkeypatch.context() as context:
         context.setattr(DownloadService, "fetch_pdf", repair_while_fetching)
         assert tick({"items": [item]}) == 1
-    assert not list(tmp_path.rglob("*.pdf"))
+    assert not list(archive.objects.all())
     with sessions() as db:
         saved = db.scalars(select(OrderResource)).one()
         assert saved.download_url == replacement

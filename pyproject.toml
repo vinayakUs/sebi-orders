@@ -8,6 +8,7 @@ version = "0.1.0"
 description = "Date-based SEBI order ingestion and main PDF archive"
 requires-python = ">=3.11"
 dependencies = [
+    "boto3>=1.37,<2",
     "SQLAlchemy>=2.0.36,<3",
     "psycopg[binary]>=3.2,<4",
     "pydantic>=2.10,<3",
@@ -18,7 +19,13 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-test = ["pytest>=8,<10", "PyYAML>=6,<7", "ruff>=0.10,<1", "openapi-spec-validator>=0.8,<1"]
+test = [
+    "pytest>=8,<10",
+    "PyYAML>=6,<7",
+    "ruff>=0.10,<1",
+    "openapi-spec-validator>=0.8,<1",
+    "moto[s3]>=5.1.15,<6",
+]
 
 [project.scripts]
 sebi-ingest = "ingestion.main:main"

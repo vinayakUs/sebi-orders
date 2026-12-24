@@ -1,0 +1,228 @@
+openapi: 3.1.0
+info:
+  title: SEBI orders scraper
+  version: 2.0.0
+  description: |
+    Proposed contract for the external scraper. The archive is the client.
+    Responses contain listing details and stable direct file URLs. Send the access token
+    only to the scraper. Times are RFC 3339 UTC. Dates are Indian calendar dates.
+    Send category_code for each order. The archive supplies the category display name.
+    Return only the main order PDF link when possible. Never follow an annexure
+    or correction link to fetch bytes. The archive only downloads role=main, at
+    most once successfully per source_id. Older mixed responses are accepted.
+    The example uses SEBI listing 105858 with an illustrative observation time.
+servers:
+  - url: https://scraper.example.com
+    description: Replace with the provider base URL
+security:
+  - bearerAuth: []
+paths:
+  /v1/orders:
+    get:
+      operationId: listOrdersByDate
+      summary: Return all SEBI orders listed in an inclusive date range
+      description: |
+        Interpret both dates in Asia/Kolkata. Filter by listing_date.
+        The dates can be equal. Return HTTP 400 for a reversed or invalid range.
+        Return all matching orders in one response. If the source website has
+        multiple pages, collect every page before responding. Return an error
+        if the scrape is incomplete. An empty items array means the complete
+        range was checked and no orders matched.
+        Repeated requests can overlap. Use the same source_id for each listing
+        and include current main PDF links, even for previously seen orders.
+      parameters:
+        - name: from_date
+          in: query
+          required: true
+          description: First listing date to include.
+          schema: {type: string, format: date}
+          example: '2026-11-25'
+        - name: to_date
+          in: query
+          required: true
+          description: Last listing date to include.
+          schema: {type: string, format: date}
+          example: '2026-11-26'
+      responses:
+        '200':
+          description: All matching listings for the requested dates
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrderResult'
+              examples:
+                mainOnly:
+                  summary: Preferred response with only the main PDF
+                  value:
+                    items:
+                      - source_id: '105858'
+                        category_code: AO
+                        title: Adjudication Order in the matter of investigation in the Financial Statements of Lloyds Enterprises Limited
+                        listing_date: '2026-11-25'
+                        order_number: Order/MS/SM/2026-27/32860-32862
+                        source_url: https://www.sebi.gov.in/enforcement/orders/nov-2026/adjudication-order-in-the-matter-of-investigation-in-the-financial-statements-of-lloyds-enterprises-limited_105858.html
+                        observed_at: '2026-12-04T06:00:00Z'
+                        resources:
+                          - role: main
+                            download_url: https://www.sebi.gov.in/sebi_data/attachdocs/nov-2026/1795608219257.pdf
+                corrected:
+                  summary: Mixed response accepted for compatibility. Only the main PDF is eligible.
+                  value:
+                    items:
+                      - source_id: '105858'
+                        category_code: AO
+                        title: Adjudication Order in the matter of investigation in the Financial Statements of Lloyds Enterprises Limited
+                        listing_date: '2026-11-25'
+                        order_number: Order/MS/SM/2026-27/32860-32862
+                        source_url: https://www.sebi.gov.in/enforcement/orders/nov-2026/adjudication-order-in-the-matter-of-investigation-in-the-financial-statements-of-lloyds-enterprises-limited_105858.html
+                        observed_at: '2026-12-04T06:00:00Z'
+                        resources:
+                          - resource_key: main
+                            role: main
+                            download_url: https://www.sebi.gov.in/sebi_data/attachdocs/nov-2026/1795608219257.pdf
+                          - resource_key: correction-1
+                            role: corrigendum
+                            download_url: https://www.sebi.gov.in/sebi_data/commondocs/dec-2026/corrigendum%20in%20the%20matter%20of%20investigation%20in%20the%20Financial_p.pdf
+                emptyRange:
+                  summary: No listings in the requested range
+                  value:
+                    items: []
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '5XX':
+          $ref: '#/components/responses/Unavailable'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  schemas:
+    Key:
+      type: string
+      pattern: '^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$'
+    HttpsUrl:
+      type: string
+      format: uri
+      pattern: '^https://\S+$'
+      maxLength: 8192
+    OrderResult:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Order'
+    Order:
+      type: object
+      additionalProperties: false
+      required: [source_id, category_code, title, listing_date, source_url, observed_at, resources]
+      properties:
+        source_id:
+          $ref: '#/components/schemas/Key'
+          description: Stable across all categories. Use the SEBI listing ID where available or assign a durable provider ID.
+        category_code:
+          type: string
+          enum: [SAT, CHAIRPERSON_MEMBERS, SETTLEMENT_BOARD, SETTLEMENT_TRIBUNAL_COURT, RTI_AA, CORPORATISATION, AO, COURT, SPECIAL_COURT, ED_CGM, REGULATION_30A]
+        title:
+          type: string
+          pattern: '\S'
+          description: Plain title with HTML removed. Preserve links separately.
+        listing_date:
+          type: string
+          format: date
+          description: Use the calendar date displayed on the SEBI orders listing. Do not derive this value from the PDF or scrape timestamp.
+        order_number:
+          type: string
+          pattern: '\S'
+          description: Exact printed reference or range, when available.
+        source_url:
+          $ref: '#/components/schemas/HttpsUrl'
+          description: Official listing permalink or direct document link.
+        observed_at:
+          type: string
+          format: date-time
+          pattern: 'Z$'
+          description: When the scraper observed this listing. Preserve the original timestamp when replaying a response.
+        resources:
+          type: array
+          description: |
+            Return one item with role=main for the primary order PDF, or an empty
+            array when missing. The archive ignores any non-main items. A later
+            response may supply a missing main PDF. Completed files stay final.
+          contains:
+            type: object
+            required: [role]
+            properties:
+              role: {const: main}
+          minContains: 0
+          maxContains: 1
+          items:
+            $ref: '#/components/schemas/Resource'
+    Resource:
+      type: object
+      additionalProperties: false
+      required: [role, download_url]
+      properties:
+        resource_key:
+          $ref: '#/components/schemas/Key'
+          description: Optional legacy attachment identifier. Ignored by this archive.
+        role:
+          type: string
+          enum: [main, annexure, corrigendum, other]
+          description: Mark only the original order PDF as main. Corrections and annexures must retain their own roles, even when they are the only links.
+        download_url:
+          $ref: '#/components/schemas/HttpsUrl'
+          description: Direct link to durable bytes. Resolve PDF viewer wrappers before emitting.
+    Error:
+      type: object
+      required: [code, message, retryable]
+      properties:
+        code: {type: string}
+        message: {type: string}
+        retryable: {type: boolean}
+        request_id: {type: string}
+  responses:
+    BadRequest:
+      description: Invalid request
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Unauthorized:
+      description: Missing or expired credential
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Forbidden:
+      description: Insufficient permission
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    RateLimited:
+      description: Pause until the retry window
+      headers:
+        Retry-After:
+          description: Seconds to wait
+          required: true
+          schema: {type: integer, minimum: 0}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example: {code: RATE_LIMITED, message: Slow down., retryable: true}
+    Unavailable:
+      description: Scraper or upstream unavailable
+      headers:
+        Retry-After:
+          description: Suggested delay in seconds
+          schema: {type: integer, minimum: 0}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          example: {code: UPSTREAM_TIMEOUT, message: SEBI did not respond., retryable: true}

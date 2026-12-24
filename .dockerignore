@@ -1,0 +1,11 @@
+.git
+.env*
+.venv
+*.log
+*.pdf
+archive
+**/__pycache__
+*.egg-info
+.pytest_cache
+.ruff_cache
+tests

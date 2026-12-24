@@ -1,0 +1,2 @@
+# Install with crontab -e as the archive user. Times use the cron host's timezone.
+0 8,20 * * * cd /opt/sebi-orders && /opt/sebi-orders/.venv/bin/python -m ingestion.main >> /opt/sebi-orders/ingest.log 2>&1

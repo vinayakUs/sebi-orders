@@ -156,7 +156,9 @@ components:
           description: |
             Return one item with role=main for the primary order PDF, or an empty
             array when missing. The archive ignores any non-main items. A later
-            response may supply a missing main PDF. Completed files stay final.
+            response may supply or correct the link while a download is pending.
+            Main links must use HTTPS on www.sebi.gov.in or sebi.gov.in, port 443,
+            without credentials. Completed files stay final.
           contains:
             type: object
             required: [role]

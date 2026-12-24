@@ -114,3 +114,100 @@ def test_untrusted_url_is_never_requested(tick, item):
 def test_size_limit(tick, item, monkeypatch):
     monkeypatch.setattr(download_service, "MAX_PDF_BYTES", 10)
     assert tick({"items": [item]}) == 1
+
+
+@pytest.mark.postgres
+def test_pending_download_uses_corrected_url(tick, item, sessions):
+    original = item["resources"][0]["download_url"]
+    replacement = "https://www.sebi.gov.in/new.pdf"
+    assert tick({"items": [item]}, {original: 404}) == 1
+    with sessions() as db:
+        pending_id = db.scalar(select(OrderResource.id))
+
+    corrected = dict(item, resources=[{"role": "main", "download_url": replacement}])
+    assert tick({"items": [corrected]}, {original: 404}) == 0
+    assert [str(r.url) for r in tick.downloads] == [original, replacement]
+    with sessions() as db:
+        saved = db.scalars(select(OrderResource)).one()
+        assert saved.id == pending_id and saved.download_url == replacement
+        assert saved.downloaded_at and saved.object_key
+
+    # A later replay of the old URL cannot change a completed file.
+    assert tick({"items": [item]}) == 0
+    assert len(tick.downloads) == 2
+    with sessions() as db:
+        assert db.scalar(select(OrderResource.download_url)) == replacement
+
+
+@pytest.mark.postgres
+def test_corrected_url_survives_failed_download_and_missing_link(tick, item, sessions):
+    original = item["resources"][0]["download_url"]
+    replacement = "https://sebi.gov.in/retry.pdf"
+    assert tick({"items": [item]}, {original: 404}) == 1
+    corrected = dict(item, resources=[{"role": "main", "download_url": replacement}])
+    assert tick({"items": [corrected]}, {replacement: 503}) == 1
+    with sessions() as db:
+        saved = db.scalars(select(OrderResource)).one()
+        assert saved.download_url == replacement and saved.downloaded_at is None
+    assert tick({"items": [dict(item, resources=[])]}) == 0
+    assert [str(r.url) for r in tick.downloads] == [original, replacement, replacement]
+
+
+@pytest.mark.postgres
+def test_invalid_replacement_cannot_displace_pending_url(tick, item, sessions):
+    original = item["resources"][0]["download_url"]
+    assert tick({"items": [item]}, {original: 404}) == 1
+    item["resources"][0]["download_url"] = "https://unknown.example.org/untrusted.pdf"
+    assert tick({"items": [item]}, {original: 404}) == 1
+    assert [str(r.url) for r in tick.downloads] == [original, original]
+    with sessions() as db:
+        assert db.scalar(select(OrderResource.download_url)) == original
+
+
+@pytest.mark.postgres
+def test_url_change_during_download_discards_old_bytes(tick, item, sessions, monkeypatch, tmp_path):
+    original = item["resources"][0]["download_url"]
+    replacement = "https://sebi.gov.in/updated.pdf"
+    fetch = DownloadService.fetch_pdf
+
+    def repair_while_fetching(self, url):
+        data = fetch(self, url)
+        with sessions.begin() as db:
+            db.scalars(select(OrderResource)).one().download_url = replacement
+        return data
+
+    with monkeypatch.context() as context:
+        context.setattr(DownloadService, "fetch_pdf", repair_while_fetching)
+        assert tick({"items": [item]}) == 1
+    assert not list(tmp_path.rglob("*.pdf"))
+    with sessions() as db:
+        saved = db.scalars(select(OrderResource)).one()
+        assert saved.download_url == replacement
+        assert saved.downloaded_at is None and saved.object_key is None
+    assert tick({"items": []}) == 0
+    assert [str(r.url) for r in tick.downloads] == [original, replacement]
+
+
+@pytest.mark.postgres
+def test_mixed_replay_refreshes_only_pending_links(tick, item, sessions):
+    def listing(source_id, path):
+        return dict(
+            item,
+            source_id=source_id,
+            resources=[{"role": "main", "download_url": f"https://sebi.gov.in/{path}.pdf"}],
+        )
+
+    previous = [listing("1", "stored"), listing("2", "broken")]
+    assert tick({"items": previous}, {"https://sebi.gov.in/broken.pdf": 404}) == 1
+    tick.downloads.clear()
+    current = [listing("1", "ignored"), listing("2", "fixed"), listing("3", "new")]
+    assert tick({"items": current}) == 0
+    assert [r.url.path for r in tick.downloads] == ["/fixed.pdf", "/new.pdf"]
+    with sessions() as db:
+        saved = list(db.scalars(select(OrderResource)))
+        assert len(saved) == 3 and all(row.downloaded_at for row in saved)
+        assert {row.download_url for row in saved} == {
+            "https://sebi.gov.in/stored.pdf",
+            "https://sebi.gov.in/fixed.pdf",
+            "https://sebi.gov.in/new.pdf",
+        }

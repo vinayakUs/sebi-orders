@@ -37,7 +37,11 @@ class OrderResource(Base):
         CheckConstraint("sha256 ~ '^[0-9a-f]{64}$'"),
         CheckConstraint("size_bytes > 0"),
         CheckConstraint("btrim(media_type) <> '' AND media_type !~* '^[[:space:]]*text/html'"),
-        CheckConstraint("num_nonnulls(sha256, size_bytes, media_type, downloaded_at) IN (0,4)"),
+        CheckConstraint("object_key ~ '[^[:space:]]'", name="order_resources_object_key_nonblank"),
+        CheckConstraint(
+            "num_nonnulls(object_key, sha256, size_bytes, media_type, downloaded_at) IN (0, 5)",
+            name="order_resources_receipt_complete",
+        ),
     )
 
 

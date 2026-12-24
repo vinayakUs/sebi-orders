@@ -69,3 +69,19 @@ def test_lock_released_after_error(engine, tick):
         raise RuntimeError("simulated failure")
     assert tick({"items": []}) == 0
     assert len(tick.requests) == 1
+
+
+@pytest.mark.parametrize("key", [None, "", "   ", "\t\n"])
+def test_completed_receipt_requires_nonblank_key(tick, item, sessions, key):
+    assert tick({"items": [item]}) == 0
+    with pytest.raises(IntegrityError) as failure, sessions.begin() as session:
+        session.scalars(select(OrderResource)).one().object_key = key
+    assert failure.value.orig.sqlstate == "23514"
+
+
+def test_pending_receipt_cannot_have_storage_key(tick, item, sessions):
+    url = item["resources"][0]["download_url"]
+    assert tick({"items": [item]}, files={url: 503}) == 1
+    with pytest.raises(IntegrityError) as failure, sessions.begin() as session:
+        session.scalars(select(OrderResource)).one().object_key = "premature.pdf"
+    assert failure.value.orig.sqlstate == "23514"

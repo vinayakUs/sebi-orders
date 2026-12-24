@@ -22,7 +22,13 @@ Use Python 3.11+ and PostgreSQL 16. Run commands from the repository root.
    psql -X -v ON_ERROR_STOP=1 -h localhost -U orders -d sebi_orders -f sql/sebi_orders.sql
    ```
 
-   If you already applied the four-table date-based SQL, reuse that database. For future schema changes, apply explicit SQL and update the corresponding models and tests.
+   **Existing installations** using the previous four-table schema should apply [the receipt upgrade](sql/upgrade_order_receipts.sql) once instead of running the setup again. Fresh installations already include these constraints.
+
+   ```sh
+   psql -X -v ON_ERROR_STOP=1 -h localhost -U orders -d sebi_orders -f sql/upgrade_order_receipts.sql
+   ```
+
+   If validation fails, the upgrade leaves the old constraints and data intact. Check the listed resource IDs against the archived files, repair any incomplete receipts and retry. The application never runs SQL upgrades automatically.
 
 3. Edit `.env` and configure the scraper before running a live import. Environment variables take priority over the file.
 
@@ -46,6 +52,8 @@ Use Python 3.11+ and PostgreSQL 16. Run commands from the repository root.
 
 The [crontab example](crontab) runs at 08:00 and 20:00 in the cron host's timezone. Use `crontab -e` as the archive owner to add the line alongside existing jobs. Adjust the checkout path, log location and schedule first. On a UTC host use `30 2,14 * * *` for the same India times. A session-level PostgreSQL advisory lock skips overlapping runs. Use a direct connection or session pooling.
 
+All database work runs on the connection holding the advisory lock. HTTP requests run outside database transactions. If that connection drops, ingestion exits with an error on detecting the disconnect. The next cron run acquires a new lock and resumes from committed data.
+
 ## Data flow
 
 1. Read `sync_state.last_synced_date` or use `START_DATE` on the first run. Request all listings through today in Asia/Kolkata. Repeat the previous end date to catch later publications on the same day.
@@ -54,11 +62,11 @@ The [crontab example](crontab) runs at 08:00 and 20:00 in the cron host's timezo
    GET /v1/orders?from_date=2026-12-23&to_date=2026-12-24
    ```
 
-2. Validate the response and load the category map once. Save listings, new main links and the end date in one transaction. The `source_id` uniquely identifies a listing. Replays preserve the original metadata. A later result can supply a missing main link. A complete empty response advances the date. An incomplete scrape must return an error.
+2. Validate the response and load the category map once. Save listings, new or corrected main links and the end date in one transaction. The `source_id` uniquely identifies a listing. Replays preserve the original metadata. A later result can supply a missing main link or replace the URL of a pending download. A missing link never clears an existing URL. A main URL outside the allowed SEBI hosts fails validation for the range. A complete empty response advances the date. An incomplete scrape must return an error.
 3. Attempt each resource with `downloaded_at IS NULL` once, even if the scraper request failed. Only direct HTTPS links on sebi.gov.in and www.sebi.gov.in are accepted. Redirects are disabled. The maximum file size is 50 MiB. Each PDF must parse and contain at least one page.
-4. Save the file at `sebi/orders/{order_id}/main.pdf` under the storage root. Record the storage key, SHA-256, byte count, media type and completion time in a separate transaction. A retry verifies an existing file before recording success. An existing file with a different checksum is left untouched.
+4. After fetching the PDF, lock the pending row and confirm the URL still matches before saving `sebi/orders/{order_id}/main.pdf` under the storage root. If the URL changed during transfer, discard those bytes and retry the updated link on a later run. Record the nonblank storage key, SHA-256, byte count, media type and completion time together. Pending rows have all five fields null. A retry verifies an existing file before recording success. An existing file with a different checksum is left untouched.
 
-A run returns 0 on success or overlap and 1 on failure. Failed downloads stay pending. A broken URL must be repaired on the pending resource. If a link appears after its listing has fallen outside the date range, pause scheduling and move `last_synced_date` back to the listing date to recheck it. Existing completed files are skipped.
+A run returns 0 on success or overlap and 1 on failure. Failed downloads stay pending. When the scraper supplies a corrected URL for a pending resource, the same run tries it. Completed downloads keep their original URL and file. If a link appears after its listing has fallen outside the date range, pause scheduling and move `last_synced_date` back to the listing date to recheck it.
 
 Check progress in PostgreSQL.
 

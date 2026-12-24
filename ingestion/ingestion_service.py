@@ -60,10 +60,10 @@ class IngestionService:
                     links.setdefault(item.source_id, url)
 
             orders.insert_if_absent(rows)
-            # Include existing listings. A later scrape may supply a missing main link.
+            # A later scrape can supply a missing link or correct a pending one.
             if links:
                 ids = orders.find_by_source_ids(list(links))
-                resources.insert_if_absent(
+                resources.upsert_pending_links(
                     [
                         {"order_id": ids[key], "role": "main", "download_url": url}
                         for key, url in links.items()

@@ -3,15 +3,16 @@ from io import BytesIO
 
 import httpx
 from pypdf import PdfReader
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
 
 from common.logger import error_summary
+from ingestion.schemas import parse_pdf_url
 from repositories.order_resource_repository import OrderResourceRepository, PendingDownload
 from storage.storage_service import StorageService
 
 LOG = logging.getLogger(__name__)
 MAX_PDF_BYTES = 50 * 1024 * 1024
-SEBI_HOSTS = {"www.sebi.gov.in", "sebi.gov.in"}
 
 
 class DownloadService:
@@ -30,6 +31,8 @@ class DownloadService:
             try:
                 self.download_resource(resource)
             except Exception as exc:
+                if isinstance(exc, DBAPIError) and exc.connection_invalidated:
+                    raise
                 LOG.error(
                     "PDF still pending for order %s (%s)", resource.order_id, error_summary(exc)
                 )
@@ -41,24 +44,19 @@ class DownloadService:
         data = self.fetch_pdf(resource.download_url)
         self.validate_pdf(data)
         key = self.storage.generate_storage_key(resource.order_id)
-        stored = self.storage.save(key, data)
         with self.sessions.begin() as session:
-            OrderResourceRepository(session).mark_downloaded(
-                resource.id,
+            resources = OrderResourceRepository(session)
+            resources.lock_pending_download(resource)
+            stored = self.storage.save(key, data)
+            resources.mark_downloaded(
+                resource,
                 object_key=stored.object_key,
                 sha256=stored.sha256,
                 size_bytes=stored.size_bytes,
             )
 
     def fetch_pdf(self, url: str) -> bytes:
-        link = httpx.URL(url)
-        if (
-            link.scheme != "https"
-            or link.host not in SEBI_HOSTS
-            or link.port not in (None, 443)
-            or link.userinfo
-        ):
-            raise ValueError("Expected a direct SEBI HTTPS URL")
+        link = parse_pdf_url(url)
         data = bytearray()
         with self.files.stream(
             "GET", link, follow_redirects=False, headers={"Accept-Encoding": "identity"}

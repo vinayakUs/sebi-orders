@@ -1,7 +1,7 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 
-from sqlalchemy import URL, Engine, create_engine, text
+from sqlalchemy import URL, Connection, Engine, create_engine, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -27,26 +27,29 @@ def build_engine(config: DatabaseConfig) -> Engine:
     )
 
 
-def session_factory(engine: Engine) -> sessionmaker[Session]:
-    return sessionmaker(bind=engine, expire_on_commit=False)
+def session_factory(bind: Engine | Connection) -> sessionmaker[Session]:
+    return sessionmaker(bind=bind, expire_on_commit=False)
 
 
 @contextmanager
-def ingestion_lock(engine: Engine) -> Iterator[bool]:
-    """Hold one physical connection outside the short application transactions."""
-    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
-        acquired = conn.scalar(text("SELECT pg_try_advisory_lock(:project, :job)"), LOCK_KEY)
+def ingestion_lock(engine: Engine) -> Iterator[Connection | None]:
+    """Yield the connection that owns the session lock, or None for an overlapping run."""
+    with engine.connect() as conn:
         try:
-            yield bool(acquired)
-        finally:
-            if acquired:
-                try:
-                    released = conn.scalar(
-                        text("SELECT pg_advisory_unlock(:project, :job)"), LOCK_KEY
-                    )
-                    if not released:
-                        raise RuntimeError("Lost ingestion lock")
-                except Exception:
-                    # Do not return a possibly locked PostgreSQL session to the pool.
-                    conn.invalidate()
-                    raise
+            # The session lock survives commit. Each ORM transaction must start clean.
+            with conn.begin():
+                acquired = conn.scalar(
+                    text("SELECT pg_try_advisory_lock(:project, :job)"), LOCK_KEY
+                )
+            if not acquired:
+                yield None
+                return
+            yield conn
+            if conn.invalidated or not conn.scalar(
+                text("SELECT pg_advisory_unlock(:project, :job)"), LOCK_KEY
+            ):
+                raise RuntimeError("Lost ingestion lock")
+        except BaseException:
+            # A physical disconnect also releases any lock if acquisition or cleanup failed.
+            conn.invalidate()
+            raise

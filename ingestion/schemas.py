@@ -4,6 +4,7 @@ import re
 from datetime import date
 from typing import Annotated, Literal, Self
 
+import httpx
 from pydantic import (
     AfterValidator,
     AnyHttpUrl,
@@ -17,6 +18,20 @@ from pydantic import (
 )
 
 _HTTP_URL = TypeAdapter(AnyHttpUrl)
+SEBI_HOSTS = {"www.sebi.gov.in", "sebi.gov.in"}
+
+
+def parse_pdf_url(value: str) -> httpx.URL:
+    """Check a main link before accepting a replacement and again before fetching it."""
+    link = httpx.URL(value)
+    if (
+        link.scheme != "https"
+        or link.host not in SEBI_HOSTS
+        or link.port not in (None, 443)
+        or link.userinfo
+    ):
+        raise ValueError("Expected a direct SEBI HTTPS URL")
+    return link
 
 
 def check_https(value: str) -> str:
@@ -40,6 +55,12 @@ class ScraperResource(Payload):
     role: Literal["main", "annexure", "corrigendum", "other"]
     download_url: HttpsUrl
     resource_key: Key | None = None
+
+    @model_validator(mode="after")
+    def validate_main_url(self) -> Self:
+        if self.role == "main":
+            parse_pdf_url(self.download_url)
+        return self
 
 
 class ScraperOrder(Payload):

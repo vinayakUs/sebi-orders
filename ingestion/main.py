@@ -1,6 +1,7 @@
 """One ingestion run. crond is responsible for scheduling it."""
 
 import logging
+from datetime import date
 
 import httpx
 from sqlalchemy import Engine
@@ -22,15 +23,27 @@ from storage.storage_service import StorageService
 LOG = logging.getLogger(__name__)
 
 
-def run(engine: Engine, ingestion: IngestionService, downloads: DownloadService) -> int:
-    with ingestion_lock(engine) as acquired:
-        if not acquired:
+def run(
+    engine: Engine,
+    scraper: ScraperClient,
+    start_date: date,
+    files: httpx.Client,
+    storage: StorageService,
+) -> int:
+    with ingestion_lock(engine) as connection:
+        if connection is None:
             LOG.info("Skipped because another ingestion is running")
             return 0
+        sessions = session_factory(connection)
+        ingestion = IngestionService(sessions, scraper, start_date)
+        downloads = DownloadService(sessions, files, storage)
         sync_failed = False
         try:
             ingestion.sync_orders()
         except Exception as exc:
+            if connection.invalidated:
+                # Retrying on a new physical connection would bypass the lock.
+                raise
             LOG.error("Could not sync order listings (%s)", error_summary(exc))
             sync_failed = True
         # A failed scrape should never suppress retries of known PDF links.
@@ -45,7 +58,6 @@ def main() -> int:
         storage = StorageService(StorageConfig().storage_root)
         settings = IngestionConfig()
         engine = build_engine(DatabaseConfig())
-        sessions = session_factory(engine)
         try:
             token = scraper.scraper_token.get_secret_value().strip()
             with (
@@ -58,9 +70,7 @@ def main() -> int:
                 ) as api,
                 httpx.Client(timeout=60, follow_redirects=False, trust_env=False) as files,
             ):
-                ingestion = IngestionService(sessions, ScraperClient(api), settings.start_date)
-                downloads = DownloadService(sessions, files, storage)
-                return run(engine, ingestion, downloads)
+                return run(engine, ScraperClient(api), settings.start_date, files, storage)
         finally:
             engine.dispose()
     except Exception as exc:

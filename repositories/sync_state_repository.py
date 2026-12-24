@@ -1,6 +1,6 @@
 from datetime import date
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
 from models import SyncState
@@ -19,8 +19,12 @@ class SyncStateRepository:
     def update_sync_state(self, sync_date: date) -> None:
         statement = (
             update(SyncState)
-            .where(SyncState.feed == FEED)
+            .where(
+                SyncState.feed == FEED,
+                or_(SyncState.last_synced_date.is_(None), SyncState.last_synced_date <= sync_date),
+            )
             .values(last_synced_date=sync_date, last_success_at=func.now())
             .returning(SyncState.feed)
         )
-        self.session.execute(statement).scalar_one()
+        if self.session.execute(statement).scalar_one_or_none() is None:
+            raise RuntimeError("Missing sync state or stale ingestion date")

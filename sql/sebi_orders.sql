@@ -48,11 +48,13 @@ CREATE TABLE order_resources (
     download_url text NOT NULL CHECK (download_url ~ '^https://[^[:space:]]+$'),
     created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     sha256 text CHECK (sha256 ~ '^[0-9a-f]{64}$'),
-    object_key text,
+    object_key text CONSTRAINT order_resources_object_key_nonblank CHECK (object_key ~ '[^[:space:]]'),
     size_bytes bigint CHECK (size_bytes > 0),
     media_type text CHECK (btrim(media_type) <> '' AND media_type !~* '^[[:space:]]*text/html'),
     downloaded_at timestamptz,
-    CHECK (num_nonnulls(sha256, size_bytes, media_type, downloaded_at) IN (0,4)),
+    CONSTRAINT order_resources_receipt_complete CHECK (
+        num_nonnulls(object_key, sha256, size_bytes, media_type, downloaded_at) IN (0, 5)
+    ),
     UNIQUE (order_id)
 );
 CREATE INDEX pending_main_pdfs ON order_resources (created_at, id)
